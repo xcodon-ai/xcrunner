@@ -9,6 +9,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,45 @@ def keeper_env(environ: Mapping[str, str]) -> dict[str, str]:
     own environment through ``nsexec``.
     """
     return {k: v for k, v in environ.items() if k in KEEPER_ENV_NAMES or k.startswith("LC_")}
+
+
+def own_image_group(rootfs: Path) -> int:
+    """Give the image files the caller's primary group. Returns how many changed.
+
+    The keeper maps one host gid into the sandbox: the caller's primary group.
+    Overlay copies a lower file up with the file's own group, and the kernel
+    refuses a group with no mapping (EOVERFLOW). So the first write to /etc,
+    /tmp or any other image folder fails, and the keeper cannot even create
+    the /etc/hosts mount point. An image store in a setgid folder (a shared
+    project folder on a cluster) gives every extracted file the folder's group.
+
+    The rootfs folder changes last, so its group tells a later start that the
+    walk is done, and a finished image costs one stat. Files of another user
+    are left alone: the caller may not change them.
+    """
+    uid, gid = os.getuid(), os.getgid()
+    try:
+        st = os.lstat(rootfs)
+    except FileNotFoundError:
+        return 0  # the keeper reports a missing image in its log
+    if st.st_gid == gid or st.st_uid != uid:
+        return 0
+    log.info("giving image %s the group %d, so overlay can copy its files up", rootfs, gid)
+
+    def own(path: str) -> int:
+        st = os.lstat(path)
+        if st.st_gid == gid or st.st_uid != uid:
+            return 0
+        os.lchown(path, -1, gid)
+        # chown clears the setuid and setgid bits of a file; the image keeps its modes.
+        if stat.S_ISREG(st.st_mode) and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            os.chmod(path, stat.S_IMODE(st.st_mode))
+        return 1
+
+    changed = 0
+    for dirpath, dirnames, filenames in os.walk(rootfs, topdown=False):
+        changed += sum(own(os.path.join(dirpath, n)) for n in dirnames + filenames)
+    return changed + own(str(rootfs))
 
 
 def process_start_time(pid: int) -> str | None:
@@ -121,6 +161,7 @@ class NsEngine:
     def _start_locked(self, container: Container) -> None:
         if self.is_running(container):
             return
+        own_image_group(Path(container.image_rootfs))
         if container.env_dir:
             prepare_env_layer(container)
         upper, work = self.layer_paths(container)
